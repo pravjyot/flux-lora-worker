@@ -15,11 +15,13 @@ the ~24GB base model.
 Job input/output shapes deliberately match lib/runpodFlux.ts exactly, so the Next.js app does not
 need to change its request-building or response-parsing code:
   input:  { prompt, negative_prompt, width, height, num_inference_steps, guidance_scale, seed,
-            lora?: { filename, strength } }
+            lora?: { url | filename, strength } }
   output: { "image_url": "data:image/png;base64,<...>" }
 """
 import base64
+import hashlib
 import os
+import urllib.request
 from io import BytesIO
 
 import runpod
@@ -28,6 +30,8 @@ from diffusers import FluxPipeline
 
 MODEL_NAME = os.environ.get("MODEL_NAME", "black-forest-labs/FLUX.1-dev")
 LORA_DIR = os.environ.get("LORA_DIR", "/runpod-volume/flux-loras")
+# LoRAs given by URL (the same files fal.ai loads) are downloaded once and kept here for as long as the worker lives.
+LORA_CACHE_DIR = os.environ.get("LORA_CACHE_DIR", "/tmp/flux-lora-cache")
 LORA_ADAPTER_NAME = "character"
 
 print(f"[flux-lora-worker] Loading {MODEL_NAME} from Hugging Face (slow part of a cold start)...")
@@ -43,21 +47,48 @@ pipe.enable_model_cpu_offload()
 print("[flux-lora-worker] Pipeline loaded and ready.")
 
 
-def _apply_lora(lora_input):
-    """Loads the requested LoRA onto the pipeline for this job. Raises a clear error if the file
-    isn't on the volume rather than silently generating without it -- a silent miss here would be
-    much harder to notice than a job failure."""
-    filename = lora_input.get("filename")
-    if not filename:
-        raise ValueError("lora.filename is required when the lora field is provided.")
-    strength = lora_input.get("strength", 1.0)
+def _download_lora(url):
+    """Fetches a LoRA by URL into the cache (once per URL) and returns its path. Only https is accepted. A download that fails
+    raises, so the job fails visibly instead of generating without the LoRA."""
+    if not url.startswith("https://"):
+        raise ValueError("lora.url must be an https URL.")
+    os.makedirs(LORA_CACHE_DIR, exist_ok=True)
+    path = os.path.join(LORA_CACHE_DIR, hashlib.sha256(url.encode()).hexdigest()[:32] + ".safetensors")
+    if os.path.isfile(path):
+        return path
+    request = urllib.request.Request(url)
+    token = os.environ.get("HF_TOKEN")
+    if token and url.startswith("https://huggingface.co/"):
+        request.add_header("Authorization", f"Bearer {token}")  # lets a private repo of the same account work too
+    tmp = path + ".part"
+    with urllib.request.urlopen(request, timeout=300) as response, open(tmp, "wb") as out:
+        while True:
+            chunk = response.read(1 << 20)
+            if not chunk:
+                break
+            out.write(chunk)
+    os.replace(tmp, path)  # never leaves a half-written file under the final name
+    return path
 
-    lora_path = os.path.join(LORA_DIR, filename)
-    if not os.path.isfile(lora_path):
-        raise FileNotFoundError(
-            f"LoRA file not found at {lora_path}. Confirm it was uploaded to the network volume "
-            f"under {LORA_DIR} and that this endpoint has that volume attached."
-        )
+
+def _apply_lora(lora_input):
+    """Loads the requested LoRA onto the pipeline for this job: from lora.url when given (downloaded once and cached), otherwise from
+    lora.filename on the network volume. Raises a clear error if it cannot be found rather than silently generating without it -- a
+    silent miss here would be much harder to notice than a job failure."""
+    strength = lora_input.get("strength", 1.0)
+    url = lora_input.get("url")
+    if url:
+        lora_path = _download_lora(url)
+    else:
+        filename = lora_input.get("filename")
+        if not filename:
+            raise ValueError("lora.url or lora.filename is required when the lora field is provided.")
+        lora_path = os.path.join(LORA_DIR, filename)
+        if not os.path.isfile(lora_path):
+            raise FileNotFoundError(
+                f"LoRA file not found at {lora_path}. Confirm it was uploaded to the network volume "
+                f"under {LORA_DIR} and that this endpoint has that volume attached."
+            )
 
     pipe.load_lora_weights(lora_path, adapter_name=LORA_ADAPTER_NAME)
     pipe.set_adapters([LORA_ADAPTER_NAME], adapter_weights=[strength])
