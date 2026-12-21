@@ -15,7 +15,8 @@ the ~24GB base model.
 Job input/output shapes deliberately match lib/runpodFlux.ts exactly, so the Next.js app does not
 need to change its request-building or response-parsing code:
   input:  { prompt, negative_prompt, width, height, num_inference_steps, guidance_scale, seed,
-            lora?: { url | filename, strength } }
+            lora?: { url | filename, strength },   (a single LoRA)
+            loras?: [{ url | filename, strength }, ...] }   (several, applied together; wins over lora)
   output: { "image_url": "data:image/png;base64,<...>" }
 """
 import base64
@@ -32,7 +33,7 @@ MODEL_NAME = os.environ.get("MODEL_NAME", "black-forest-labs/FLUX.1-dev")
 LORA_DIR = os.environ.get("LORA_DIR", "/runpod-volume/flux-loras")
 # LoRAs given by URL (the same files fal.ai loads) are downloaded once and kept here for as long as the worker lives.
 LORA_CACHE_DIR = os.environ.get("LORA_CACHE_DIR", "/tmp/flux-lora-cache")
-LORA_ADAPTER_NAME = "character"
+MAX_LORAS = 4  # more than this on one picture mostly adds memory use and muddy results
 
 print(f"[flux-lora-worker] Loading {MODEL_NAME} from Hugging Face (slow part of a cold start)...")
 pipe = FluxPipeline.from_pretrained(
@@ -71,27 +72,41 @@ def _download_lora(url):
     return path
 
 
-def _apply_lora(lora_input):
-    """Loads the requested LoRA onto the pipeline for this job: from lora.url when given (downloaded once and cached), otherwise from
-    lora.filename on the network volume. Raises a clear error if it cannot be found rather than silently generating without it -- a
-    silent miss here would be much harder to notice than a job failure."""
-    strength = lora_input.get("strength", 1.0)
+def _lora_path(lora_input):
+    """Resolves one LoRA request to a file: from lora.url when given (downloaded once and cached), otherwise from lora.filename on the
+    network volume. Raises a clear error if it cannot be found rather than silently generating without it -- a silent miss here would be
+    much harder to notice than a job failure."""
     url = lora_input.get("url")
     if url:
-        lora_path = _download_lora(url)
-    else:
-        filename = lora_input.get("filename")
-        if not filename:
-            raise ValueError("lora.url or lora.filename is required when the lora field is provided.")
-        lora_path = os.path.join(LORA_DIR, filename)
-        if not os.path.isfile(lora_path):
-            raise FileNotFoundError(
-                f"LoRA file not found at {lora_path}. Confirm it was uploaded to the network volume "
-                f"under {LORA_DIR} and that this endpoint has that volume attached."
-            )
+        return _download_lora(url)
+    filename = lora_input.get("filename")
+    if not filename:
+        raise ValueError("lora.url or lora.filename is required for each lora.")
+    lora_path = os.path.join(LORA_DIR, filename)
+    if not os.path.isfile(lora_path):
+        raise FileNotFoundError(
+            f"LoRA file not found at {lora_path}. Confirm it was uploaded to the network volume "
+            f"under {LORA_DIR} and that this endpoint has that volume attached."
+        )
+    return lora_path
 
-    pipe.load_lora_weights(lora_path, adapter_name=LORA_ADAPTER_NAME)
-    pipe.set_adapters([LORA_ADAPTER_NAME], adapter_weights=[strength])
+
+def _apply_loras(loras):
+    """Loads every requested LoRA onto the pipeline for this job and sets each one's strength, so they act together (for example a
+    character LoRA plus a style LoRA). The pipeline is shared between jobs, so the caller must unload them afterwards."""
+    names, weights = [], []
+    try:
+        for i, lora_input in enumerate(loras):
+            name = f"lora{i}"
+            pipe.load_lora_weights(_lora_path(lora_input), adapter_name=name)
+            names.append(name)
+            weights.append(float(lora_input.get("strength", 1.0)))
+        pipe.set_adapters(names, adapter_weights=weights)
+    except Exception:
+        if names:
+            pipe.unload_lora_weights()  # a half-loaded set must not stay attached for the next job
+        raise
+
 
 
 def handler(job):
@@ -104,12 +119,15 @@ def handler(job):
     steps = job_input.get("num_inference_steps", 28)
     guidance_scale = job_input.get("guidance_scale", 3.5)
     seed = job_input.get("seed", 0)
-    lora_input = job_input.get("lora")
+    # "loras" is a list (applied together, each with its own strength); the older single "lora" field still works.
+    loras = job_input.get("loras") or ([job_input["lora"]] if job_input.get("lora") else [])
+    if len(loras) > MAX_LORAS:
+        raise ValueError(f"At most {MAX_LORAS} loras per job.")
 
     lora_applied = False
     try:
-        if lora_input:
-            _apply_lora(lora_input)
+        if loras:
+            _apply_loras(loras)
             lora_applied = True
 
         generator = torch.Generator("cpu").manual_seed(seed)
