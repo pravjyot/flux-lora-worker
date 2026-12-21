@@ -1,10 +1,15 @@
+# Versions are pinned to what works with the base image's torch 2.4.0. Unpinned (">=") installs pulled in a newer transformers that
+# needs a newer torchvision than the image has, and the worker died at start-up with "operator torchvision::nms does not exist".
+torch==2.4.0
+torchvision==0.19.0
 runpod>=1.6.0
-diffusers>=0.31.0
-transformers>=4.43.0
-accelerate>=0.33.0
+diffusers==0.31.0
+transformers==4.46.3
+huggingface_hub>=0.25,<1.0
+accelerate==1.1.1
 sentencepiece>=0.2.0
 protobuf>=4.25.0
 safetensors>=0.4.0
 # Required by diffusers' load_lora_weights/set_adapters for Flux (PEFT backend) -- the throwaway
 # no-LoRA test worker this was forked from didn't need it since it never loaded a LoRA.
-peft>=0.11.0
+peft==0.13.2

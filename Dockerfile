@@ -7,6 +7,9 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Fail the build, not the live worker, if the libraries do not fit together.
+RUN python3 -c "import torch, torchvision; from diffusers import FluxPipeline; print(torch.__version__, torchvision.__version__)"
+
 COPY handler.py .
 
 CMD ["python3", "-u", "handler.py"]
