@@ -99,7 +99,6 @@ def handler(job):
     prompt = job_input.get("prompt")
     if not prompt:
         raise ValueError("input.prompt is required.")
-    negative_prompt = job_input.get("negative_prompt") or None
     width = job_input.get("width", 1024)
     height = job_input.get("height", 1024)
     steps = job_input.get("num_inference_steps", 28)
@@ -114,9 +113,10 @@ def handler(job):
             lora_applied = True
 
         generator = torch.Generator("cpu").manual_seed(seed)
+        # FLUX.1-dev is guidance-distilled: this diffusers version's FluxPipeline takes no negative_prompt (passing one raised
+        # "unexpected keyword argument"), so it is accepted in the job input but not used.
         image = pipe(
             prompt=prompt,
-            negative_prompt=negative_prompt,
             width=width,
             height=height,
             num_inference_steps=steps,
